@@ -45,16 +45,11 @@
                 <td class="text-truncate"><a href="{{ item.full_url }}/" target="_blank">{{ item.full_url }}/</a></td>
                 <td class="cell-wrap">
                     {% for ip in item.ip_fqdn %}
-                        {% if forloop.counter == 3 %}
-                            {% if item.display_ellipsis %}
-                                {{ ip }}<br><a href="{% url 'app:item_detail' item_id=item.id %}">more</a>
-                            {% else %}
-                                {{ ip }}
-                            {% endif %}
-                        {% else %}
-                            {{ ip }}<br>
-                        {% endif %}
+                        {{ ip }}{% if not forloop.last or item.display_ellipsis %}<br>{% endif %}
                     {% endfor %}
+                    {% if item.display_ellipsis %}
+                        <a href="{% url 'app:item_detail' item_id=item.id %}">more</a>
+                    {% endif %}
                 </td>
                 <td>
                     <span class="actions-row">
