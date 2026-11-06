@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 from users.models import APIKey
 # from .models import InboxEntry, ExtDynLists, Script
 from .firewall_drivers import userid_push_targets
+from .otf_crypto import DecryptionError as OTFDecryptionError
 from .models import InboxEntry, ExtDynLists, Favorite, ActivityLog, AppSettings, BlockedIP, NginxRejection, ShortenedURL, WhitelistedIP, OneTimeFile, OTFRecipient, OTFSession, OTFDownload, OneTimeSecret, OTSRecipient, OTSAccess, Paste, Firewall, FirewallGroup, UserIdMapping, ALLOWED_LINK_SCHEMES
 from .forms import ExtDynListsForm, ShortenedURLForm
 from .email import send_file_shared_email, send_otp_email, send_access_notification, send_secret_shared_email
@@ -4050,7 +4051,6 @@ def otf_upload_view(request):
             return render(request, 'otf_upload.html', form_context)
 
         otf = OneTimeFile(
-            file=uploaded_file,
             original_filename=uploaded_file.name,
             uploaded_by=request.user,
             recipient_email=recipients[0],
@@ -4060,6 +4060,7 @@ def otf_upload_view(request):
             intended_recipients=recipients if mode == OneTimeFile.MODE_CASUAL else [],
             expiry_hours=expiry_hours,
         )
+        otf.store_upload(uploaded_file)
         otf.save()
 
         base_url = _otf_base_url()
@@ -4171,6 +4172,14 @@ def otf_download_view(request, token):
         code = request.POST.get('otp', '').strip()
         if rcpt.verify_otp(code):
             from django.utils import timezone as tz
+            # Decrypt before consuming the recipient's single use, so a
+            # corrupt or unreadable file does not burn their link for nothing.
+            try:
+                payload = otf.read_plaintext()
+            except (OTFDecryptionError, OSError):
+                logger.exception('OTF %s: could not read/decrypt for secure download', otf.pk)
+                log_activity(request, 'otf_decrypt_failed', otf.original_filename, f'mode=secure, by={rcpt.email}')
+                return render(request, 'otf_error.html', {'message': 'This file could not be read. Contact the sender.'})
             rcpt.downloaded = True
             rcpt.downloaded_at = tz.now()
             rcpt.burned = True
@@ -4187,7 +4196,7 @@ def otf_download_view(request, token):
 
             log_activity(request, 'otf_downloaded', otf.original_filename, f'mode=secure, by={rcpt.email}')
 
-            response = HttpResponse(otf.file.read(), content_type='application/octet-stream')
+            response = HttpResponse(payload, content_type='application/octet-stream')
             response['Content-Disposition'] = f'attachment; filename="{otf.original_filename}"'
 
             if all(r.burned for r in otf.recipients.all()):
@@ -4340,6 +4349,13 @@ def otf_casual_download_view(request, casual_token):
             })
 
         from django.utils import timezone as tz
+        # Decrypt before counting the download against the session.
+        try:
+            file_bytes = otf.read_plaintext()
+        except (OTFDecryptionError, OSError):
+            logger.exception('OTF %s: could not read/decrypt for casual download', otf.pk)
+            log_activity(request, 'otf_decrypt_failed', otf.original_filename, f'mode=casual, by={session.email}')
+            return render(request, 'otf_error.html', {'message': 'This file could not be read. Contact the sender.'})
         OTFSession.objects.filter(id=session.id).update(download_count=session.download_count + 1)
         session.refresh_from_db()
 
@@ -4358,7 +4374,7 @@ def otf_casual_download_view(request, casual_token):
             f'mode=casual, by={session.email}, count={session.download_count}/{otf.max_downloads}',
         )
 
-        response = HttpResponse(otf.file.read(), content_type='application/octet-stream')
+        response = HttpResponse(file_bytes, content_type='application/octet-stream')
         response['Content-Disposition'] = f'attachment; filename="{otf.original_filename}"'
         return response
 

@@ -1132,6 +1132,10 @@ class OneTimeFile(models.Model):
     ]
 
     file = models.FileField(upload_to='otf/', verbose_name='File')
+    # Per-file AES-256 key (base64). The file on disk is ciphertext under this
+    # key; burning blanks it (crypto-shredding). Empty on unburned rows means a
+    # legacy plaintext upload from before encryption shipped.
+    file_key = EncryptedCharField(max_length=255, blank=True, default='', db_default='', editable=False)
     original_filename = models.CharField(max_length=500, verbose_name='Original Filename')
     token = models.CharField(max_length=64, unique=True, blank=True)
     uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='uploaded_files')
@@ -1179,18 +1183,58 @@ class OneTimeFile(models.Model):
     def is_available(self):
         return not self.burned and not self.is_expired
 
+    def store_upload(self, uploaded_file):
+        """Encrypt an upload under a fresh per-file key and write it to disk.
+
+        Call before save(). The on-disk name is random so the original filename
+        never appears in MEDIA_ROOT; it lives only in original_filename.
+        """
+        from .otf_crypto import EncryptingFile, new_key
+        self.file_key = new_key()
+        disk_name = f'{secrets.token_hex(16)}.bin'
+        self.file.save(disk_name, EncryptingFile(uploaded_file, self.file_key, disk_name), save=False)
+
+    def read_plaintext(self):
+        """Return the decrypted file bytes. Raises otf_crypto.DecryptionError."""
+        from .otf_crypto import DecryptionError, decrypt_file, is_encrypted_file
+        if self.burned:
+            raise DecryptionError('file is burned')
+        with self.file.open('rb') as fh:
+            if self.file_key:
+                return decrypt_file(self.file_key, fh)
+            if is_encrypted_file(fh):
+                raise DecryptionError('key destroyed')
+            # Legacy plaintext upload from before encryption shipped. These
+            # age out within the 7-day max expiry.
+            return fh.read()
+
     def burn_disk(self):
-        """Delete the file from disk and mark burned. Audit rows kept."""
+        """Destroy the key, mark burned, then delete the file. Audit rows kept.
+
+        Blanking file_key is the real burn: whatever copies of the ciphertext
+        survive (SSD remapping, snapshots, a failed unlink) are unreadable.
+        The row is updated first so the link dies even if the unlink fails.
+        The file path stays in the DB (delete(save=False) only clears the
+        in-memory name), which lets the cleanup loop retry and the health
+        check flag any file still on disk.
+        """
         from django.utils import timezone
         self.burned = True
+        self.file_key = ''
         if self.downloaded and not self.downloaded_at:
             self.downloaded_at = timezone.now()
-        self.save(update_fields=['burned', 'downloaded_at'])
+        self.save(update_fields=['burned', 'file_key', 'downloaded_at'])
         if self.file:
+            name = self.file.name
             try:
                 self.file.delete(save=False)
-            except Exception:
+            except FileNotFoundError:
                 pass
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception(
+                    'OTF burn: failed to delete %s (id=%s); file is still on disk', name, self.pk,
+                )
 
     # Legacy alias; older callers (e.g. otf_delete_view) expect .burn()
     def burn(self):

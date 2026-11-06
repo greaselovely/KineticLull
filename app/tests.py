@@ -60,7 +60,7 @@ class RejectionAttributionTestCase(TestCase):
 
     def timeline(self, ip, window='30d'):
         response = self.client.get(
-            reverse('app:blocked_ip_timeline'), {'ip': ip, 'window': window},
+            reverse('api_v1:blocked_ip_timeline'), {'ip': ip, 'window': window},
         )
         return response, response.json()
 
@@ -250,5 +250,166 @@ class BlockedIPTimelineViewTests(RejectionAttributionTestCase):
         self.assertIn('error', data)
 
     def test_missing_ip_is_rejected(self):
-        response = self.client.get(reverse('app:blocked_ip_timeline'))
+        response = self.client.get(reverse('api_v1:blocked_ip_timeline'))
         self.assertEqual(response.status_code, 400)
+
+
+# ── One-Time File crypto-shredding ─────────────────────────────────────────
+
+import io
+import os
+import shutil
+import tempfile
+from unittest import mock
+
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
+from django.test import override_settings
+
+from . import otf_crypto
+from .models import OneTimeFile, OTFRecipient
+
+
+class OTFCryptoFormatTests(TestCase):
+    def _roundtrip(self, data):
+        key = otf_crypto.new_key()
+        blob = b''.join(otf_crypto.encrypt_chunks(key, [data]))
+        return key, blob, otf_crypto.decrypt_file(key, io.BytesIO(blob))
+
+    def test_roundtrip_at_chunk_boundaries(self):
+        c = otf_crypto.CHUNK_SIZE
+        for size in (0, 1, c - 1, c, c + 1, 2 * c + 5):
+            data = os.urandom(size)
+            _, _, out = self._roundtrip(data)
+            self.assertEqual(out, data, f'size={size}')
+
+    def test_uneven_input_pieces_are_rechunked(self):
+        key = otf_crypto.new_key()
+        data = os.urandom(otf_crypto.CHUNK_SIZE + 777)
+        pieces = [data[i:i + 1000] for i in range(0, len(data), 1000)]
+        blob = b''.join(otf_crypto.encrypt_chunks(key, pieces))
+        self.assertEqual(otf_crypto.decrypt_file(key, io.BytesIO(blob)), data)
+
+    def test_tampered_byte_fails(self):
+        key, blob, _ = self._roundtrip(b'secret payload')
+        bad = bytearray(blob)
+        bad[-1] ^= 1
+        with self.assertRaises(otf_crypto.DecryptionError):
+            otf_crypto.decrypt_file(key, io.BytesIO(bytes(bad)))
+
+    def test_truncation_fails(self):
+        key, blob, _ = self._roundtrip(os.urandom(otf_crypto.CHUNK_SIZE + 10))
+        cut = blob[:otf_crypto.HEADER_LEN + otf_crypto.CT_CHUNK_SIZE]
+        with self.assertRaises(otf_crypto.DecryptionError):
+            otf_crypto.decrypt_file(key, io.BytesIO(cut))
+
+    def test_wrong_or_destroyed_key_fails(self):
+        _, blob, _ = self._roundtrip(b'secret payload')
+        with self.assertRaises(otf_crypto.DecryptionError):
+            otf_crypto.decrypt_file(otf_crypto.new_key(), io.BytesIO(blob))
+        with self.assertRaises(otf_crypto.DecryptionError):
+            otf_crypto.decrypt_file('', io.BytesIO(blob))
+
+
+class OTFCryptoShredTests(TestCase):
+    PLAINTEXT = b'TOP-SECRET-MARKER ' * 1000
+
+    def setUp(self):
+        self.media = tempfile.mkdtemp()
+        self.override = override_settings(MEDIA_ROOT=self.media)
+        self.override.enable()
+        self.user = CustomUser.objects.create_user(email='owner@example.com', password='pw')
+
+    def tearDown(self):
+        self.override.disable()
+        shutil.rmtree(self.media, ignore_errors=True)
+
+    def _make(self, mode=OneTimeFile.MODE_SECURE):
+        otf = OneTimeFile(
+            original_filename='Q3 plans.xlsx', uploaded_by=self.user,
+            recipient_email='r@example.com', mode=mode,
+        )
+        otf.store_upload(SimpleUploadedFile('Q3 plans.xlsx', self.PLAINTEXT))
+        otf.save()
+        return otf
+
+    def test_disk_holds_only_ciphertext_under_random_name(self):
+        otf = self._make()
+        path = otf.file.path
+        self.assertNotIn('Q3', os.path.basename(path))
+        raw = open(path, 'rb').read()
+        self.assertTrue(raw.startswith(otf_crypto.MAGIC))
+        self.assertNotIn(b'TOP-SECRET-MARKER', raw)
+        self.assertEqual(OneTimeFile.objects.get(pk=otf.pk).read_plaintext(), self.PLAINTEXT)
+
+    def test_key_is_wrapped_in_the_database(self):
+        otf = self._make()
+        with connection.cursor() as c:
+            c.execute('SELECT file_key FROM app_onetimefile WHERE id=%s', [otf.pk])
+            stored = c.fetchone()[0]
+        self.assertTrue(stored.startswith('enc:v1:'))
+        self.assertNotIn(otf.file_key, stored)
+
+    def test_burn_destroys_key_so_surviving_ciphertext_is_useless(self):
+        otf = self._make()
+        surviving_copy = open(otf.file.path, 'rb').read()  # e.g. an SSD remnant
+        otf.burn_disk()
+        otf.refresh_from_db()
+        self.assertTrue(otf.burned)
+        self.assertEqual(otf.file_key, '')
+        self.assertFalse(os.path.exists(os.path.join(self.media, otf.file.name)))
+        with connection.cursor() as c:
+            c.execute('SELECT file_key FROM app_onetimefile WHERE id=%s', [otf.pk])
+            self.assertEqual(c.fetchone()[0], '')
+        with self.assertRaises(otf_crypto.DecryptionError):
+            otf_crypto.decrypt_file(otf.file_key, io.BytesIO(surviving_copy))
+
+    def test_legacy_plaintext_upload_still_downloads(self):
+        os.makedirs(os.path.join(self.media, 'otf'), exist_ok=True)
+        with open(os.path.join(self.media, 'otf', 'old.txt'), 'wb') as f:
+            f.write(b'legacy bytes')
+        otf = OneTimeFile.objects.create(
+            file='otf/old.txt', original_filename='old.txt', uploaded_by=self.user,
+            recipient_email='r@example.com',
+        )
+        self.assertEqual(otf.read_plaintext(), b'legacy bytes')
+
+    def test_encrypted_file_without_key_is_refused(self):
+        otf = self._make()
+        OneTimeFile.objects.filter(pk=otf.pk).update(file_key='')
+        with self.assertRaises(otf_crypto.DecryptionError):
+            OneTimeFile.objects.get(pk=otf.pk).read_plaintext()
+
+    def _secure_post(self, otf):
+        from django.utils import timezone as tz
+        rcpt = OTFRecipient.objects.create(file=otf, email='r@example.com')
+        rcpt.otp = '123456'
+        rcpt.otp_created_at = tz.now()
+        rcpt.save()
+        with mock.patch('app.views.send_access_notification'):
+            resp = self.client.post(reverse('app:otf_download', args=[rcpt.token]), {'otp': '123456'})
+        rcpt.refresh_from_db()
+        return resp, rcpt
+
+    def test_secure_download_serves_plaintext_then_shreds(self):
+        otf = self._make()
+        path = otf.file.path
+        resp, rcpt = self._secure_post(otf)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.content, self.PLAINTEXT)
+        otf.refresh_from_db()
+        self.assertTrue(otf.burned)
+        self.assertEqual(otf.file_key, '')
+        self.assertFalse(os.path.exists(path))
+
+    def test_unreadable_file_does_not_consume_recipient(self):
+        otf = self._make()
+        with open(otf.file.path, 'r+b') as f:
+            f.seek(-1, os.SEEK_END)
+            last = f.read(1)
+            f.seek(-1, os.SEEK_END)
+            f.write(bytes([last[0] ^ 1]))
+        resp, rcpt = self._secure_post(otf)
+        self.assertNotEqual(resp.content, self.PLAINTEXT)
+        self.assertFalse(rcpt.burned)
+        self.assertFalse(rcpt.downloaded)

@@ -55,6 +55,7 @@ class Command(BaseCommand):
         )
         from users.models import CustomUser, APIKey
         from django.contrib.auth.models import Group
+        from app.otf_crypto import is_encrypted_file
 
         with open(data_json_path) as f:
             data = json.load(f)
@@ -188,8 +189,9 @@ class Command(BaseCommand):
             )
             self.stdout.write(f'  URL: {s["short_code"]}')
 
-        # Restore media files (OTF uploads + branding) BEFORE OTF records,
-        # so the FileField references point to files that actually exist.
+        # Restore media files (branding). media/otf/ is skipped even when an
+        # older archive contains it: restoring it would resurrect files that
+        # were burned after the backup was taken.
         media_src = os.path.join(tmpdir, 'media')
         if os.path.isdir(media_src):
             media_dest = Path(settings.MEDIA_ROOT)
@@ -197,6 +199,9 @@ class Command(BaseCommand):
             for sub in os.listdir(media_src):
                 src = os.path.join(media_src, sub)
                 dst = media_dest / sub
+                if sub == 'otf':
+                    self.stdout.write('  Media: otf/ skipped (One-Time Files are never restored)')
+                    continue
                 if os.path.isdir(src):
                     shutil.copytree(src, dst, dirs_exist_ok=True)
                     self.stdout.write(f'  Media: {sub}/')
@@ -206,7 +211,13 @@ class Command(BaseCommand):
             owner = None
             if o.get('uploaded_by_email'):
                 owner = CustomUser.objects.filter(email=o['uploaded_by_email']).first()
-            OneTimeFile.objects.update_or_create(
+            # File bytes are not in the archive. If the file is not already on
+            # this box (e.g. restoring onto the same live server), the record
+            # comes back as burned audit history, not a dead link.
+            file_present = bool(o.get('file_path')) and os.path.isfile(
+                os.path.join(settings.MEDIA_ROOT, o['file_path'])
+            )
+            obj, _ = OneTimeFile.objects.update_or_create(
                 token=o['token'],
                 defaults={
                     'file': o['file_path'],
@@ -217,10 +228,26 @@ class Command(BaseCommand):
                     'expires_at': _parse_dt(o.get('expires_at')) or datetime.now(),
                     'downloaded': o.get('downloaded', False),
                     'downloaded_at': _parse_dt(o.get('downloaded_at')),
-                    'burned': o.get('burned', False),
+                    'burned': o.get('burned', False) or not file_present,
                 },
             )
-            self.stdout.write(f'  OTF: {o["original_filename"]}')
+            # Per-file keys are never backed up. An encrypted file on disk
+            # whose row has no key (new row, or a different box) can never be
+            # decrypted, so burn it rather than leave a link that 500s.
+            if not obj.burned and not obj.file_key:
+                try:
+                    with obj.file.open('rb') as fh:
+                        unreadable = is_encrypted_file(fh)
+                except OSError:
+                    unreadable = True
+                if unreadable:
+                    obj.burn_disk()
+            elif obj.burned and obj.file_key:
+                # Archive says burned but this box still holds the key: finish
+                # the burn so the key and file do not outlive the record.
+                obj.burn_disk()
+            note = '' if not obj.burned or o.get('burned') else ' (record only, marked burned)'
+            self.stdout.write(f'  OTF: {o["original_filename"]}{note}')
 
         # Favorites
         for fav in data.get('favorites', []):

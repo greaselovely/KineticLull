@@ -197,6 +197,7 @@ def _start_scheduler_threads():
         - Secure-mode files where every recipient has burned: burn from disk
           even if not yet expired (the file is no longer reachable).
         - Casual-mode files only burn on expiry or manual delete.
+        - Burned rows whose file is somehow still on disk: retry the delete.
         """
         time.sleep(120)
         while True:
@@ -214,6 +215,10 @@ def _start_scheduler_threads():
                     recipients = list(otf.recipients.all())
                     if recipients and all(r.burned for r in recipients):
                         otf.burn_disk()
+                # Retry any burned file whose unlink failed earlier. Anything
+                # still stuck is surfaced by the otf_disk health check.
+                from app.otf_hygiene import retry_leaked_deletes
+                retry_leaked_deletes()
             except Exception:
                 pass
             time.sleep(300)

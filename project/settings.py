@@ -98,6 +98,11 @@ DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
         'NAME': BASE_DIR / 'db.sqlite3',
+        'OPTIONS': {
+            # Zero freed pages so erased secrets (burned OTF keys, OTS bodies)
+            # do not linger in the database file's free list.
+            'init_command': 'PRAGMA secure_delete=ON;',
+        },
     }
 }
 

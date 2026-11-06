@@ -536,6 +536,58 @@ def check_panos_userid_push():
     )
 
 
+def check_otf_disk():
+    """Flag One-Time File bytes that outlived their row.
+
+    A burned file still on disk breaks the product's core promise, and before
+    this check the delete failure was swallowed. The cleanup loop already
+    retries every 5 minutes, so anything reported here is stuck (usually a
+    permissions or ownership problem on media/otf/).
+    """
+    import shlex
+    from .otf_hygiene import scan, otf_dir
+
+    try:
+        result = scan()
+    except Exception as e:
+        return _check('otf_disk', 'One-Time File disk cleanup', False, 'warning', f'Could not scan {otf_dir()}: {e}')
+
+    leaks, orphans, overdue = result['leaks'], result['orphans'], result['overdue']
+    user = _app_user()
+
+    if leaks or orphans:
+        paths = leaks + orphans
+        shown = paths[:20]
+        parts = []
+        if leaks:
+            parts.append(f'{len(leaks)} burned file(s) still on disk')
+        if orphans:
+            parts.append(f'{len(orphans)} file(s) with no database record')
+        cmds = [f'ls -la {shlex.quote(otf_dir())}/']
+        cmds += [f'sudo rm -f {shlex.quote(p)}' for p in shown]
+        if len(paths) > len(shown):
+            cmds.append(f'# ...and {len(paths) - len(shown)} more; re-check after removing these')
+        cmds.append(f'sudo chown -R {shlex.quote(user)}: {shlex.quote(otf_dir())}')
+        return _check(
+            'otf_disk', 'One-Time File disk cleanup', False, 'error',
+            '; '.join(parts) + '.',
+            why='These files should have been deleted. The link no longer works, but the contents are readable on '
+                'the server. The cleanup loop retries every 5 minutes, so this usually means the app user cannot '
+                'delete files in media/otf/.',
+            fix_commands=cmds,
+        )
+
+    if overdue:
+        return _check(
+            'otf_disk', 'One-Time File disk cleanup', False, 'warning',
+            f'{len(overdue)} expired file(s) not yet burned (oldest expired {min(o.expires_at for o in overdue):%Y-%m-%d %H:%M}).',
+            why='Expired files are burned by a background thread every 5 minutes. If they pile up, that thread is not running.',
+            fix_commands=['sudo systemctl restart kineticlull', 'journalctl -u kineticlull --since "1 hour ago" | grep -i otf'],
+        )
+
+    return _check('otf_disk', 'One-Time File disk cleanup', True, 'ok', 'No leftover files in media/otf/.')
+
+
 CHECKS = [
     check_code_stale,
     check_version_up_to_date,
@@ -547,6 +599,7 @@ CHECKS = [
     check_nginx_patch_state,
     check_b2_backup_freshness,
     check_panos_userid_push,
+    check_otf_disk,
 ]
 
 

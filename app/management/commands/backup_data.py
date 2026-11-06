@@ -7,7 +7,7 @@ Usage:
 
 Each backup creates a timestamped .tar.gz in backups/data/ containing:
     - data.json: all model rows (users, groups, EDLs, URLs, OTF records, settings, etc.)
-    - media/otf/: uploaded one-time files (as stored on disk)
+    - media/otf/ is NOT included: burned One-Time Files must not outlive the burn
 """
 
 import os
@@ -132,7 +132,7 @@ class Command(BaseCommand):
             'created_at': iso(s.created_at),
         } for s in ShortenedURL.objects.select_related('created_by').all()]
 
-        # OneTimeFiles (record metadata - actual file bytes travel in the tar)
+        # OneTimeFiles (audit metadata only - file bytes are never backed up)
         data['one_time_files'] = [{
             'file_path': o.file.name,  # relative to MEDIA_ROOT, e.g. "otf/abc.bin"
             'original_filename': o.original_filename,
@@ -197,10 +197,9 @@ class Command(BaseCommand):
 
             with tarfile.open(archive_path, 'w:gz') as tar:
                 tar.add(data_path, arcname='data.json')
-                # Include media/otf/ contents under media/otf/ inside the tar
-                media_otf = Path(settings.MEDIA_ROOT) / 'otf'
-                if media_otf.exists():
-                    tar.add(str(media_otf), arcname='media/otf')
+                # media/otf/ is deliberately NOT backed up. One-Time Files must
+                # be gone once burned; a copy in a 30-day tarball (and in B2)
+                # would outlive the burn. OTF rows above are audit metadata only.
                 # Branding logo if present
                 branding = Path(settings.MEDIA_ROOT) / 'branding'
                 if branding.exists():
