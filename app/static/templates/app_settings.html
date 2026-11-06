@@ -434,12 +434,10 @@
                                 <span class="text-muted ms-2">Last refreshed: never</span>
                                 {% endif %}
                             </div>
-                            <form method="post" action="{% url 'app:refresh_bot_list' %}" class="ms-auto">
-                                {% csrf_token %}
-                                <button type="submit" class="btn btn-sm btn-outline-secondary">
-                                    <i class="bi bi-arrow-clockwise me-1"></i>Refresh from upstream
-                                </button>
-                            </form>
+                            {# Associated via form= with the sibling form below settings-form. Never nest a <form> here: the inner </form> closes settings-form early and every field after it drops out of Save. #}
+                            <button type="submit" form="refresh-bot-list-form" class="btn btn-sm btn-outline-secondary ms-auto">
+                                <i class="bi bi-arrow-clockwise me-1"></i>Refresh from upstream
+                            </button>
                         </div>
                         <div class="form-text mt-2">
                             Refresh requires worker restart to take effect. CLI fallback if the button fails:
@@ -657,6 +655,7 @@
     <form id="take-local-backup-form" method="post" action="{% url 'app:take_local_backup' %}" style="display:none;">{% csrf_token %}</form>
     <form id="restore-form" method="post" action="{% url 'app:restore_data' %}" style="display:none;">{% csrf_token %}</form>
     <form id="restore-from-b2-form" method="post" action="{% url 'app:restore_from_b2' %}" style="display:none;">{% csrf_token %}</form>
+    <form id="refresh-bot-list-form" method="post" action="{% url 'app:refresh_bot_list' %}" style="display:none;">{% csrf_token %}</form>
 
     {# Sticky save bar #}
     <div class="settings-save-bar">
